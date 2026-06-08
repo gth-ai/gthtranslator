@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gthtranslator — FR ↔ EN</title>
+<style>
+  :root { --bg:#0f1115; --panel:#1a1d24; --fg:#e6e6e6; --accent:#4f8cff; --muted:#8a93a3; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:14px 20px; border-bottom:1px solid #262a33; display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  select, button { background:var(--panel); color:var(--fg); border:1px solid #2c313b; border-radius:8px; padding:7px 10px; font:inherit; }
+  button { cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.5; cursor:default; }
+  .badge { color:var(--muted); font-size:13px; }
+  main { display:grid; grid-template-columns:1fr auto 1fr; gap:14px; padding:20px; align-items:stretch; }
+  textarea { width:100%; height:55vh; resize:vertical; background:var(--panel); color:var(--fg); border:1px solid #2c313b; border-radius:12px; padding:14px; font:inherit; }
+  .col h2 { font-size:13px; color:var(--muted); margin:0 0 8px; text-transform:uppercase; letter-spacing:.05em; }
+  .mid { display:flex; flex-direction:column; justify-content:center; gap:10px; }
+  .err { color:#ff7676; padding:0 20px; min-height:20px; }
+  @media (max-width:800px){ main{ grid-template-columns:1fr; } textarea{ height:34vh; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>gthtranslator</h1>
+  <label class="badge">Backend
+    <select id="endpoint">
+      <option value="lmstudio">LMStudio</option>
+      <option value="ollama">Ollama</option>
+    </select>
+  </label>
+  <label class="badge">Modèle <select id="model"></select></label>
+  <span class="badge" id="direction">auto</span>
+  <button id="swap" title="Forcer le sens">⇄ swap</button>
+  <button id="translate" class="primary">Traduire</button>
+</header>
+<div class="err" id="err"></div>
+<main>
+  <div class="col"><h2 id="srcLabel">Source</h2><textarea id="src" placeholder="Tape ou colle ton texte…"></textarea></div>
+  <div class="mid"></div>
+  <div class="col"><h2 id="tgtLabel">Traduction</h2><textarea id="tgt" readonly placeholder="…"></textarea></div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let forcedSource = null;  // null = auto-detect; else 'fr'/'en'
+
+async function loadModels() {
+  const ep = $("endpoint").value;
+  $("err").textContent = "";
+  try {
+    const r = await fetch(`/models?endpoint=${ep}`);
+    if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+    const { models } = await r.json();
+    $("model").innerHTML = models.map(m => `<option>${m}</option>`).join("");
+    const def = models.find(m => m.includes("gemma-3-4b"));
+    if (def) $("model").value = def;
+  } catch (e) {
+    $("err").textContent = "Backend injoignable — lance LMStudio ou Ollama. (" + e.message + ")";
+  }
+}
+
+function setDirection(src, tgt) {
+  const names = { fr: "Français", en: "English" };
+  $("direction").textContent = `${names[src]} → ${names[tgt]}`;
+  $("srcLabel").textContent = names[src];
+  $("tgtLabel").textContent = names[tgt];
+}
+
+$("swap").onclick = () => {
+  // cycle: auto -> fr -> en -> auto
+  forcedSource = forcedSource === null ? "fr" : forcedSource === "fr" ? "en" : null;
+  $("direction").textContent = forcedSource ? `forcé: ${forcedSource}` : "auto";
+};
+
+$("endpoint").onchange = loadModels;
+
+async function translate() {
+  const text = $("src").value.trim();
+  if (!text) return;
+  $("tgt").value = "";
+  $("err").textContent = "";
+  $("translate").disabled = true;
+  try {
+    const resp = await fetch("/translate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text, endpoint: $("endpoint").value,
+        model: $("model").value, source: forcedSource,
+      }),
+    });
+    if (!resp.ok) throw new Error((await resp.json()).detail || resp.statusText);
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const events = buf.split("\n\n");
+      buf = events.pop();
+      for (const ev of events) {
+        const isMeta = ev.includes("event: meta");
+        const isErr = ev.includes("event: error");
+        const dataLine = ev.split("\n").find(l => l.startsWith("data:"));
+        if (!dataLine) continue;
+        const data = JSON.parse(dataLine.slice(5).trim());
+        if (isMeta) setDirection(data.source, data.target);
+        else if (isErr) $("err").textContent = data.message;
+        else if (data.token) $("tgt").value += data.token;
+      }
+    }
+  } catch (e) {
+    $("err").textContent = e.message;
+  } finally {
+    $("translate").disabled = false;
+  }
+}
+
+$("translate").onclick = translate;
+$("src").addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") translate();
+});
+loadModels();
+</script>
+</body>
+</html>
