@@ -17,11 +17,15 @@ _FR_ACCENTS = set("àâäçéèêëîïôöùûüœ")
 def detect_lang(text: str) -> str:
     """Return 'fr' or 'en'. Defaults to 'en' when no signal."""
     lowered = text.lower()
-    if any(ch in _FR_ACCENTS for ch in lowered):
-        return "fr"
     words = [w.strip(".,!?;:\"'()") for w in lowered.split()]
     fr_hits = sum(1 for w in words if w in _FR_STOPWORDS)
     en_hits = sum(1 for w in words if w in _EN_STOPWORDS)
+    # Accents are one weighted signal for French, not an absolute override:
+    # English text with loanwords/names (résumé, café, naïve) must still be
+    # classified by stopword evidence when that evidence points to English.
+    accent_count = sum(1 for ch in lowered if ch in _FR_ACCENTS)
+    if accent_count and en_hits == 0:
+        fr_hits += accent_count
     if fr_hits > en_hits:
         return "fr"
     return "en"
