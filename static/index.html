@@ -39,9 +39,9 @@
 </header>
 <div class="err" id="err"></div>
 <main>
-  <div class="col"><h2 id="srcLabel">Source</h2><textarea id="src" placeholder="Tape ou colle ton texte…"></textarea></div>
+  <div class="col"><h2 id="srcLabel">Source</h2><textarea id="src" aria-label="Texte source" placeholder="Tape ou colle ton texte…"></textarea></div>
   <div class="mid"></div>
-  <div class="col"><h2 id="tgtLabel">Traduction</h2><textarea id="tgt" readonly placeholder="…"></textarea></div>
+  <div class="col"><h2 id="tgtLabel">Traduction</h2><textarea id="tgt" readonly aria-live="polite" aria-label="Traduction" placeholder="…"></textarea></div>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -51,12 +51,22 @@ let controller = null;         // aborts the in-flight translation stream
 let runId = 0;                 // guards against stale streams writing to #tgt
 let debounceTimer = null;
 
+// Describe a non-OK response without assuming the body is JSON (a 500 may return
+// plain text/HTML — calling resp.json() on that would mask the real error).
+async function describeHttpError(resp) {
+  let body = "";
+  try { body = await resp.text(); } catch { /* ignore */ }
+  let detail = "";
+  try { detail = JSON.parse(body).detail || ""; } catch { detail = body.slice(0, 200).trim(); }
+  return detail || resp.statusText || `HTTP ${resp.status}`;
+}
+
 async function loadModels() {
   const ep = $("endpoint").value;
   $("err").textContent = "";
   try {
     const r = await fetch(`/models?endpoint=${ep}`);
-    if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+    if (!r.ok) throw new Error(await describeHttpError(r));
     const { models } = await r.json();
     $("model").innerHTML = models.map(m => `<option>${m}</option>`).join("");
     const def = models.find(m => m.includes("gemma-3-4b"));
@@ -113,34 +123,38 @@ async function translate() {
       }),
       signal: myController.signal,
     });
-    if (!resp.ok) throw new Error((await resp.json()).detail || resp.statusText);
+    if (!resp.ok) throw new Error(await describeHttpError(resp));
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
+    // Process one complete SSE frame. Classify on the `event:` field line only —
+    // never the data payload, or a token whose text contains "event: error" is
+    // misclassified.
+    const handleFrame = (ev) => {
+      const lines = ev.split("\n");
+      const eventLine = lines.find(l => l.startsWith("event:"));
+      const type = eventLine ? eventLine.slice(6).trim() : "message";
+      const dataLine = lines.find(l => l.startsWith("data:"));
+      if (!dataLine) return;
+      const data = JSON.parse(dataLine.slice(5).trim());
+      if (type === "meta") setDirection(data.source, data.target);
+      else if (type === "error") $("err").textContent = data.message;
+      else if (data.token) {
+        if (!cleared) { $("tgt").value = ""; cleared = true; }
+        $("tgt").value += data.token;
+      }
+    };
     let buf = "";
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (myRun !== runId) return;            // superseded by a newer keystroke
+      if (myRun !== runId) { reader.cancel(); return; }   // superseded — release the stream
       buf += decoder.decode(value, { stream: true });
       const events = buf.split("\n\n");
       buf = events.pop();
-      for (const ev of events) {
-        const lines = ev.split("\n");
-        // Classify on the SSE `event:` field line only — never the data payload,
-        // or a token whose text contains "event: error" would be misclassified.
-        const eventLine = lines.find(l => l.startsWith("event:"));
-        const type = eventLine ? eventLine.slice(6).trim() : "message";
-        const dataLine = lines.find(l => l.startsWith("data:"));
-        if (!dataLine) continue;
-        const data = JSON.parse(dataLine.slice(5).trim());
-        if (type === "meta") setDirection(data.source, data.target);
-        else if (type === "error") $("err").textContent = data.message;
-        else if (data.token) {
-          if (!cleared) { $("tgt").value = ""; cleared = true; }
-          $("tgt").value += data.token;
-        }
-      }
+      for (const ev of events) handleFrame(ev);
     }
+    buf += decoder.decode();                  // flush any multibyte remainder
+    if (buf.trim()) handleFrame(buf);         // final frame may not end in \n\n (valid SSE)
     if (!cleared) $("tgt").value = "";        // model returned an empty translation
   } catch (e) {
     if (e.name === "AbortError") return;      // superseded — silently drop
