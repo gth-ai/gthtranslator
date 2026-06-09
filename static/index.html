@@ -35,7 +35,7 @@
   <label class="badge">Modèle <select id="model"></select></label>
   <span class="badge" id="direction">auto</span>
   <button id="swap" title="Forcer le sens">⇄ swap</button>
-  <button id="translate" class="primary">Traduire</button>
+  <span class="badge" id="status"></span>
 </header>
 <div class="err" id="err"></div>
 <main>
@@ -45,7 +45,11 @@
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
-let forcedSource = null;  // null = auto-detect; else 'fr'/'en'
+const DEBOUNCE_MS = 450;       // pause after typing before we translate (DeepL-style)
+let forcedSource = null;       // null = auto-detect; else 'fr'/'en'
+let controller = null;         // aborts the in-flight translation stream
+let runId = 0;                 // guards against stale streams writing to #tgt
+let debounceTimer = null;
 
 async function loadModels() {
   const ep = $("endpoint").value;
@@ -60,6 +64,7 @@ async function loadModels() {
   } catch (e) {
     $("err").textContent = "Backend injoignable — lance LMStudio ou Ollama. (" + e.message + ")";
   }
+  retranslate();               // re-run current text against the (new) backend
 }
 
 function setDirection(src, tgt) {
@@ -69,20 +74,35 @@ function setDirection(src, tgt) {
   $("tgtLabel").textContent = names[tgt];
 }
 
-$("swap").onclick = () => {
-  // cycle: auto -> fr -> en -> auto
-  forcedSource = forcedSource === null ? "fr" : forcedSource === "fr" ? "en" : null;
-  $("direction").textContent = forcedSource ? `forcé: ${forcedSource}` : "auto";
-};
+// Debounced trigger fired on every keystroke. Empty input stops immediately.
+function scheduleTranslate() {
+  clearTimeout(debounceTimer);
+  if (!$("src").value.trim()) {
+    if (controller) controller.abort();
+    runId++;                   // invalidate any in-flight stream
+    $("tgt").value = "";
+    $("status").textContent = "";
+    return;
+  }
+  debounceTimer = setTimeout(translate, DEBOUNCE_MS);
+}
 
-$("endpoint").onchange = loadModels;
+// Force an immediate re-translation of the current text (no debounce).
+function retranslate() {
+  clearTimeout(debounceTimer);
+  if ($("src").value.trim()) translate();
+}
 
 async function translate() {
   const text = $("src").value.trim();
   if (!text) return;
-  $("tgt").value = "";
+  if (controller) controller.abort();        // cancel the previous stream
+  controller = new AbortController();
+  const myController = controller;
+  const myRun = ++runId;                      // this run's identity
   $("err").textContent = "";
-  $("translate").disabled = true;
+  $("status").textContent = "traduction…";
+  let cleared = false;                        // keep old translation until first new token
   try {
     const resp = await fetch("/translate", {
       method: "POST",
@@ -91,6 +111,7 @@ async function translate() {
         text, endpoint: $("endpoint").value,
         model: $("model").value, source: forcedSource,
       }),
+      signal: myController.signal,
     });
     if (!resp.ok) throw new Error((await resp.json()).detail || resp.statusText);
     const reader = resp.body.getReader();
@@ -99,6 +120,7 @@ async function translate() {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (myRun !== runId) return;            // superseded by a newer keystroke
       buf += decoder.decode(value, { stream: true });
       const events = buf.split("\n\n");
       buf = events.pop();
@@ -113,20 +135,31 @@ async function translate() {
         const data = JSON.parse(dataLine.slice(5).trim());
         if (type === "meta") setDirection(data.source, data.target);
         else if (type === "error") $("err").textContent = data.message;
-        else if (data.token) $("tgt").value += data.token;
+        else if (data.token) {
+          if (!cleared) { $("tgt").value = ""; cleared = true; }
+          $("tgt").value += data.token;
+        }
       }
     }
+    if (!cleared) $("tgt").value = "";        // model returned an empty translation
   } catch (e) {
+    if (e.name === "AbortError") return;      // superseded — silently drop
     $("err").textContent = e.message;
   } finally {
-    $("translate").disabled = false;
+    if (myRun === runId) $("status").textContent = "";
   }
 }
 
-$("translate").onclick = translate;
-$("src").addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") translate();
-});
+$("swap").onclick = () => {
+  // cycle: auto -> fr -> en -> auto, then re-translate current text
+  forcedSource = forcedSource === null ? "fr" : forcedSource === "fr" ? "en" : null;
+  $("direction").textContent = forcedSource ? `forcé: ${forcedSource}` : "auto";
+  retranslate();
+};
+
+$("endpoint").onchange = loadModels;
+$("model").onchange = retranslate;
+$("src").addEventListener("input", scheduleTranslate);
 loadModels();
 </script>
 </body>

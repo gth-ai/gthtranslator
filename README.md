@@ -11,7 +11,10 @@ python3 -m venv .venv
 .venv/bin/python -m uvicorn app.main:app --port 8000
 ```
 
-Open http://localhost:8000. Pick a backend and model, type text, click Traduire.
+Open http://localhost:8000. Pick a backend and model, then just type — the
+translation updates live (DeepL-style) shortly after you pause, streamed token
+by token. No button to press. Each new keystroke cancels the in-flight stream
+and re-translates the whole current text.
 
 ## Requirements
 
