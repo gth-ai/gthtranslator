@@ -103,13 +103,16 @@ async function translate() {
       const events = buf.split("\n\n");
       buf = events.pop();
       for (const ev of events) {
-        const isMeta = ev.includes("event: meta");
-        const isErr = ev.includes("event: error");
-        const dataLine = ev.split("\n").find(l => l.startsWith("data:"));
+        const lines = ev.split("\n");
+        // Classify on the SSE `event:` field line only — never the data payload,
+        // or a token whose text contains "event: error" would be misclassified.
+        const eventLine = lines.find(l => l.startsWith("event:"));
+        const type = eventLine ? eventLine.slice(6).trim() : "message";
+        const dataLine = lines.find(l => l.startsWith("data:"));
         if (!dataLine) continue;
         const data = JSON.parse(dataLine.slice(5).trim());
-        if (isMeta) setDirection(data.source, data.target);
-        else if (isErr) $("err").textContent = data.message;
+        if (type === "meta") setDirection(data.source, data.target);
+        else if (type === "error") $("err").textContent = data.message;
         else if (data.token) $("tgt").value += data.token;
       }
     }
